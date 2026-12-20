@@ -741,6 +741,34 @@ def prioritize(nodes: list[Node]) -> list[Node]:
     )
 
 
+def select_nodes(nodes: list[Node], max_nodes: int) -> list[Node]:
+    """按国家轮询截取：每轮每国取一个（国内按 Ping 排序），小国家不被日本挤掉。
+
+    max_nodes<=0 或候选不超过上限时全量检测（2026-12-20 改：原按 Ping 全局截断
+    150 个，353 候选里 203 个没测、成功池只剩日本为主）。
+    """
+    if max_nodes <= 0 or len(nodes) <= max_nodes:
+        return list(nodes)
+    by_country: dict[str, list[Node]] = {}
+    for node in nodes:
+        by_country.setdefault(node.country_code or "??", []).append(node)
+    groups = [by_country[code] for code in sorted(by_country, key=lambda c: (len(by_country[c]), c))]
+    picked: list[Node] = []
+    round_idx = 0
+    while len(picked) < max_nodes:
+        progressed = False
+        for group in groups:
+            if round_idx < len(group):
+                picked.append(group[round_idx])
+                progressed = True
+                if len(picked) >= max_nodes:
+                    break
+        if not progressed:
+            break
+        round_idx += 1
+    return picked
+
+
 # ---------------------------------------------------------------------------
 # 分类（以 Worker 的出口信息为准，缺失时才看 Operator 关键字）
 # ---------------------------------------------------------------------------
@@ -1364,11 +1392,11 @@ def main() -> None:
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
     total_unique = len(unique_nodes)
     if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
-        unique_nodes = unique_nodes[: cfg.max_check_nodes]
+        unique_nodes = select_nodes(unique_nodes, cfg.max_check_nodes)
         log(
             "VPN GATE",
             f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique} "
-            f"(按额度上限截取前 {len(unique_nodes)} 个优质候选)",
+            f"(按国家轮询保底截取 {len(unique_nodes)} 个候选)",
         )
     else:
         log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
