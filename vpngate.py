@@ -8,6 +8,10 @@
   4. 并发调用检测 Worker（仅对瞬态超时重试，遇 HTTP 429 自动熔断）
   5. 合并静态多端口三网优选域名与优选 API 端点，并发执行真 Cloudflare 探活（不消耗 Worker 额度）
   6. 住宅与低延迟出口分配多条不同主机的活跃优选入口轮换，生成 public/data.json + index.html + nodes.txt
+  7. 累积池：跨轮次保留近 POOL_TTL_DAYS 天见过的候选（含 GeorgeXie2333 累积镜像补源），
+     小国家志愿者上线时不被单次快照漏掉；池内节点与新鲜节点一样逐个过 Worker 检测与住宅复验才入订阅。
+     持久化不靠 Actions cache：池写入 public/pool.json 随 Pages 发布，下一轮启动时从
+     自己的 Pages 地址拉回（POOL_URL 可覆盖，POOL_FILE=off 关闭），workflow 无需改动。
 
 配置全部来自环境变量。模板仓库约定：用户只需在仓库里配置 Secret `DOMAIN`，
 工作流会拼出检测地址；本地运行时可以直接设置 CHECK_WORKER。
@@ -152,7 +156,10 @@ COUNTRY_ZH = {
     "LV": "拉脱维亚", "EE": "爱沙尼亚", "LT": "立陶宛", "SK": "斯洛伐克",
     "SI": "斯洛文尼亚", "BG": "保加利亚", "RS": "塞尔维亚", "GE": "格鲁吉亚",
     "MD": "摩尔多瓦", "AM": "亚美尼亚", "KZ": "哈萨克斯坦", "UZ": "乌兹别克斯坦",
-    "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸",
+    "MN": "蒙古", "NP": "尼泊尔", "LK": "斯里兰卡", "MM": "缅甸", "EC": "厄瓜多尔",
+    "PA": "巴拿马", "VE": "委内瑞拉", "IR": "伊朗", "IQ": "伊拉克", "PK": "巴基斯坦",
+    "BD": "孟加拉国", "KH": "柬埔寨", "LA": "老挝", "PE": "秘鲁", "UY": "乌拉圭",
+    "PY": "巴拉圭", "BO": "玻利维亚", "CR": "哥斯达黎加", "GT": "危地马拉",
 }
 
 _PROTO_TCP_RE = re.compile(r"^proto\s+(tcp|tcp4|tcp6|tcp-client)\b", re.M)
@@ -356,6 +363,19 @@ def derive_nodes_url() -> str:
     return "https://<owner>.github.io/<repo>/nodes.txt"
 
 
+def derive_pool_url() -> str:
+    """累积池上一轮产物地址：自己的 Pages pool.json；本地运行无仓库信息时为空。"""
+    explicit = os.environ.get("POOL_URL", "").strip()
+    if explicit:
+        return explicit
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if "/" in repo:
+        owner, name = repo.split("/", 1)
+        if owner and name:
+            return f"https://{owner}.github.io/{name}/pool.json"
+    return ""
+
+
 @dataclass(frozen=True)
 class Config:
     vpngate_api: str
@@ -381,6 +401,11 @@ class Config:
     edge_probe_timeout: float = 3.5
     probe_edges: bool = True
     merge_mirror: bool = True
+    pool_file: str = ""
+    pool_url: str = ""
+    pool_ttl_days: float = 14.0
+    pool_max_per_country: int = 40
+    pool_max_total: int = 900
 
     @classmethod
     def load(cls) -> "Config":
@@ -429,6 +454,18 @@ class Config:
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
             merge_mirror=_env_bool("MERGE_MIRROR", True),
+            pool_file=(
+                ""
+                if os.environ.get("POOL_FILE", "").strip().lower() in ("off", "none", "-")
+                else os.environ.get("POOL_FILE", "").strip()
+                or os.path.join(
+                    os.environ.get("PUBLIC_DIR", os.path.join(REPO_DIR, "public")), "pool.json"
+                )
+            ),
+            pool_url=derive_pool_url(),
+            pool_ttl_days=_env_float("POOL_TTL_DAYS", 14.0, minimum=0.0),
+            pool_max_per_country=_env_int("POOL_MAX_PER_COUNTRY", 40, minimum=1),
+            pool_max_total=_env_int("POOL_MAX_TOTAL", 900, minimum=1),
         )
 
 
@@ -767,6 +804,125 @@ def select_nodes(nodes: list[Node], max_nodes: int) -> list[Node]:
             break
         round_idx += 1
     return picked
+
+
+
+# ---------------------------------------------------------------------------
+# 累积池：跨轮次保留候选，补小国家覆盖（2026-12-21 吸收家宽 2.0 双源累积池）
+# 池内节点不直通订阅：与新鲜节点走同一条 Worker 检测 + 住宅复验（classify_network）。
+# ---------------------------------------------------------------------------
+def _pool_entry(node: Node, last_seen: float) -> dict[str, Any]:
+    entry = node.to_dict()
+    entry["last_seen"] = last_seen
+    return entry
+
+
+def load_pool(
+    path: str, url: str = "", session: requests.Session | None = None
+) -> list[dict[str, Any]]:
+    """先读本地池文件；Actions 每轮是全新 checkout，本地没有就从自己 Pages 拉上一轮的池。"""
+    data: Any = None
+    if path and os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except Exception as exc:  # noqa: BLE001 - 池损坏不阻断流水线
+            log("POOL", f"累积池读取失败（忽略，重新积累）: {exc}")
+            return []
+    elif url:
+        try:
+            getter = session.get if session is not None else requests.get
+            resp = getter(url, timeout=20)
+            if resp.status_code == 200:
+                data = resp.json()
+                log("POOL", f"已从 Pages 拉回上一轮累积池: {url}")
+            else:
+                log("POOL", f"Pages 累积池暂不可用（HTTP {resp.status_code}），本轮从零积累")
+                return []
+        except Exception as exc:  # noqa: BLE001 - 拉不到不阻断流水线
+            log("POOL", f"Pages 累积池拉取失败（忽略，重新积累）: {exc}")
+            return []
+    else:
+        return []
+    entries = data.get("nodes") if isinstance(data, dict) else data
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def merge_pool(
+    fresh: list[Node], pool_entries: list[dict[str, Any]], cfg: Config, now: float | None = None
+) -> tuple[list[Node], list[dict[str, Any]]]:
+    """新鲜节点在前（检测截止时先保新鲜），池内独有节点按 last_seen 新到旧补后。
+
+    返回 (待检测节点, 修剪后的池条目)。修剪：超 TTL 丢弃、每国上限、总量上限
+    （总量修剪先砍大国家最旧条目，小国家保底不被挤掉）。
+    """
+    now = time.time() if now is None else now
+    cutoff = now - cfg.pool_ttl_days * 86400 if cfg.pool_ttl_days > 0 else 0.0
+    merged: dict[tuple[str, int], dict[str, Any]] = {}
+    for entry in pool_entries:
+        try:
+            host = str(entry.get("host") or "").strip().lower()
+            port = int(entry.get("port") or 0)
+            last_seen = float(entry.get("last_seen") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not host or not 1 <= port <= 65535 or last_seen < cutoff:
+            continue
+        key = (host, port)
+        if key not in merged or last_seen > merged[key]["last_seen"]:
+            merged[key] = {
+                "host": host,
+                "port": port,
+                "ip": str(entry.get("ip") or ""),
+                "country": str(entry.get("country") or ""),
+                "country_code": str(entry.get("country_code") or "").upper(),
+                "ping": entry.get("ping") if isinstance(entry.get("ping"), int) else None,
+                "score": entry.get("score") if isinstance(entry.get("score"), int) else None,
+                "last_seen": last_seen,
+            }
+    fresh_keys = {(n.host, n.port) for n in fresh}
+    for node in fresh:
+        merged[(node.host, node.port)] = _pool_entry(node, now)
+
+    # 每国上限：国内按 last_seen 新到旧保留
+    by_country: dict[str, list[dict[str, Any]]] = {}
+    for entry in merged.values():
+        by_country.setdefault(entry["country_code"] or "??", []).append(entry)
+    kept: list[dict[str, Any]] = []
+    for entries in by_country.values():
+        entries.sort(key=lambda e: -e["last_seen"])
+        kept.extend(entries[: cfg.pool_max_per_country])
+    # 总量上限：轮询式从大国家砍最旧，小国家保底
+    if len(kept) > cfg.pool_max_total:
+        kept.sort(key=lambda e: -e["last_seen"])
+        protected = [e for e in kept if e["last_seen"] >= now - 1]
+        rest = [e for e in kept if e["last_seen"] < now - 1]
+        # 小国家（池内 <=5 条）优先保留，其余按新到旧补满
+        counts: dict[str, int] = {}
+        for e in rest:
+            counts[e["country_code"] or "??"] = counts.get(e["country_code"] or "??", 0) + 1
+        small = [e for e in rest if counts[e["country_code"] or "??"] <= 5]
+        big = [e for e in rest if counts[e["country_code"] or "??"] > 5]
+        room = max(0, cfg.pool_max_total - len(protected))
+        kept = protected + (small + big)[:room]
+
+    pool_only = [e for e in kept if (e["host"], e["port"]) not in fresh_keys]
+    pool_only.sort(key=lambda e: -e["last_seen"])
+    nodes = list(fresh) + [
+        Node(
+            host=e["host"], port=e["port"], ip=e["ip"], country=e["country"],
+            country_code=e["country_code"], ping=e["ping"], score=e["score"],
+        )
+        for e in pool_only
+    ]
+    return nodes, kept
+
+
+def save_pool(path: str, entries: list[dict[str, Any]]) -> None:
+    if not path:
+        return
+    payload = {"updated_at": datetime.now(timezone.utc).isoformat(), "nodes": entries}
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
 # ---------------------------------------------------------------------------
@@ -1163,8 +1319,10 @@ def build_outputs(
     available = [r for r in results if r.get("success")]
     countries: dict[str, dict[str, Any]] = {}
     for node in available:
-        code = (node.get("country_code") or "").upper() or "??"
-        name = node.get("country") or COUNTRY_ZH.get(code) or code
+        # 以 Worker 实测出口国家分组，标注国家与出口不一致时不冒充该国住宅
+        exit_code = str((node.get("exit") or {}).get("country_code") or "").upper()
+        code = exit_code or (node.get("country_code") or "").upper() or "??"
+        name = COUNTRY_ZH.get(code) or node.get("country") or code
         group = countries.setdefault(
             code, {"code": code, "name": name, "count": 0, "residential": 0, "datacenter": 0, "unknown": 0, "nodes": []}
         )
@@ -1390,6 +1548,18 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    if cfg.pool_file:
+        pool_entries = load_pool(cfg.pool_file, cfg.pool_url, api_session)
+        unique_nodes, kept_entries = merge_pool(unique_nodes, pool_entries, cfg)
+        save_pool(cfg.pool_file, kept_entries)
+        pool_countries = sorted({e["country_code"] for e in kept_entries if e["country_code"]})
+        log(
+            "POOL",
+            f"累积池 {len(kept_entries)} 条 / {len(pool_countries)} 国"
+            f"（TTL {cfg.pool_ttl_days:g} 天，每国上限 {cfg.pool_max_per_country}），"
+            f"待检测 {len(unique_nodes)} 个（新鲜在前，池内节点同过住宅复验）",
+        )
+        source = f"{source} + cumulative-pool"
     total_unique = len(unique_nodes)
     if cfg.max_check_nodes > 0 and total_unique > cfg.max_check_nodes:
         unique_nodes = select_nodes(unique_nodes, cfg.max_check_nodes)
