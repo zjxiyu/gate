@@ -879,10 +879,16 @@ def merge_pool(
                 "ping": entry.get("ping") if isinstance(entry.get("ping"), int) else None,
                 "score": entry.get("score") if isinstance(entry.get("score"), int) else None,
                 "last_seen": last_seen,
+                "last_ok": float(entry.get("last_ok") or 0),
+                "fails": int(entry.get("fails") or 0),
             }
     fresh_keys = {(n.host, n.port) for n in fresh}
     for node in fresh:
-        merged[(node.host, node.port)] = _pool_entry(node, now)
+        entry = _pool_entry(node, now)
+        prior = merged.get((node.host, node.port)) or {}
+        entry["last_ok"] = prior.get("last_ok", 0.0)
+        entry["fails"] = prior.get("fails", 0)
+        merged[(node.host, node.port)] = entry
 
     # 每国上限：国内按 last_seen 新到旧保留
     by_country: dict[str, list[dict[str, Any]]] = {}
@@ -907,7 +913,7 @@ def merge_pool(
         kept = protected + (small + big)[:room]
 
     pool_only = [e for e in kept if (e["host"], e["port"]) not in fresh_keys]
-    pool_only.sort(key=lambda e: -e["last_seen"])
+    pool_only.sort(key=lambda e: (-(e.get("last_ok") or 0), -e["last_seen"]))
     nodes = list(fresh) + [
         Node(
             host=e["host"], port=e["port"], ip=e["ip"], country=e["country"],
@@ -916,6 +922,32 @@ def merge_pool(
         for e in pool_only
     ]
     return nodes, kept
+
+
+def update_pool_after_check(
+    entries: list[dict[str, Any]], results: list[dict[str, Any]], fresh_keys: set[tuple[str, int]],
+    now: float | None = None, max_fails: int = 3,
+) -> list[dict[str, Any]]:
+    """保活换血（吸收 free-dam-man 保留健康线 + GeorgeXie 验证窗）：
+    成功清零 fails 并记 last_ok；池内独有节点连续失败 max_fails 轮淘汰，
+    不让死节点留满 TTL 每轮白耗 Worker 额度；新鲜节点失败保留（源头还在）。
+    Worker 整体异常（rate_limited/worker_error）不计失败，避免误杀。"""
+    now = time.time() if now is None else now
+    by_key = {(r.get("host"), r.get("port")): r for r in results}
+    kept = []
+    for entry in entries:
+        key = (entry["host"], entry["port"])
+        result = by_key.get(key)
+        if result is not None:
+            if result.get("success"):
+                entry["fails"] = 0
+                entry["last_ok"] = now
+            elif not result.get("worker_error") and not result.get("rate_limited"):
+                entry["fails"] = int(entry.get("fails") or 0) + 1
+                if key not in fresh_keys and entry["fails"] >= max_fails:
+                    continue
+        kept.append(entry)
+    return kept
 
 
 def save_pool(path: str, entries: list[dict[str, Any]]) -> None:
@@ -1550,8 +1582,8 @@ def main() -> None:
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
     if cfg.pool_file:
         pool_entries = load_pool(cfg.pool_file, cfg.pool_url, api_session)
+        fresh_keys = {(n.host, n.port) for n in unique_nodes}
         unique_nodes, kept_entries = merge_pool(unique_nodes, pool_entries, cfg)
-        save_pool(cfg.pool_file, kept_entries)
         pool_countries = sorted({e["country_code"] for e in kept_entries if e["country_code"]})
         log(
             "POOL",
@@ -1602,6 +1634,11 @@ def main() -> None:
             f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
+
+    if cfg.pool_file:
+        kept_entries = update_pool_after_check(kept_entries, results, fresh_keys)
+        save_pool(cfg.pool_file, kept_entries)
+        log("POOL", f"保活换血后累积池 {len(kept_entries)} 条（连续失败 3 轮的池内死节点已淘汰）")
 
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
