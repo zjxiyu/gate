@@ -1348,6 +1348,7 @@ def build_outputs(
     edge_total: int = 0,
     edge_alive: int = 0,
     worker_requests: int = 0,
+    alerts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     available = [r for r in results if r.get("success")]
     countries: dict[str, dict[str, Any]] = {}
@@ -1395,6 +1396,7 @@ def build_outputs(
         "worker_host": worker_host,
         "duration_s": round(duration_s, 1),
         "stats": stats,
+        "alerts": alerts or [],
         "countries": countries,
     }
 
@@ -1611,6 +1613,7 @@ def main() -> None:
     # Cloudflare 免费额度打满，check 服务全返 404）。预检失败先切
     # runner 本机检测器（local_checker.py，127.0.0.1）继续本轮；
     # 本地也起不来才快速失败，不发布空结果。
+    alerts: list[dict[str, Any]] = []
     using_local = _is_loopback_url(cfg.worker_base)
     if unique_nodes and not using_local:
         probe = _check_once(unique_nodes[0], worker_session, cfg.worker_base, cfg.check_timeout)
@@ -1632,6 +1635,10 @@ def main() -> None:
                         f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
                         f"本地检测器也启动失败（{type(exc).__name__}: {exc}），本次不发布",
                     )
+                alerts.append({
+                    "level": "warn", "code": "worker_unavailable_fallback_local",
+                    "message": f"检测 Worker 不可用（{worker_host} 预检 {probe.get('error')}，疑似 Cloudflare 免费额度耗尽），已切本地检测兜底",
+                })
                 cfg = replace(cfg, worker_base=local_base, concurrency=max(cfg.concurrency, 32))
                 using_local = True
                 log(
@@ -1694,6 +1701,16 @@ def main() -> None:
         save_pool(cfg.pool_file, kept_entries)
         log("POOL", f"保活换血后累积池 {len(kept_entries)} 条（连续失败 3 轮的池内死节点已淘汰）")
 
+    if worker_errors and len(worker_errors) > len(unique_nodes) * 0.2:
+        alerts.append({
+            "level": "warn", "code": "worker_error_rate_high",
+            "message": f"检测异常 {len(worker_errors)}/{len(unique_nodes)} 超 20%，样本: {worker_errors[0].get('error')}",
+        })
+    if ratio < 0.15:
+        alerts.append({
+            "level": "warn", "code": "success_ratio_low",
+            "message": f"节点成功率仅 {ratio:.1%}（{len(success)}/{len(unique_nodes)}），住宅供给可能不足",
+        })
     edge_hosts, edge_total = resolve_edge_hosts(cfg, api_session)
     edge_alive = len(edge_hosts)
 
@@ -1709,6 +1726,7 @@ def main() -> None:
         edge_total=edge_total,
         edge_alive=edge_alive,
         worker_requests=worker_requests,
+        alerts=alerts,
     )
 
     data_path, html_path, nodes_path, nodes_text = write_outputs(data, cfg, edge_hosts)
