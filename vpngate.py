@@ -31,7 +31,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
@@ -406,6 +406,7 @@ class Config:
     pool_ttl_days: float = 14.0
     pool_max_per_country: int = 40
     pool_max_total: int = 900
+    local_fallback: bool = True
 
     @classmethod
     def load(cls) -> "Config":
@@ -466,6 +467,7 @@ class Config:
             pool_ttl_days=_env_float("POOL_TTL_DAYS", 14.0, minimum=0.0),
             pool_max_per_country=_env_int("POOL_MAX_PER_COUNTRY", 40, minimum=1),
             pool_max_total=_env_int("POOL_MAX_TOTAL", 900, minimum=1),
+            local_fallback=_env_bool("LOCAL_CHECK_FALLBACK", True),
         )
 
 
@@ -924,14 +926,13 @@ def merge_pool(
     return nodes, kept
 
 
+
 def update_pool_after_check(
     entries: list[dict[str, Any]], results: list[dict[str, Any]], fresh_keys: set[tuple[str, int]],
     now: float | None = None, max_fails: int = 3,
 ) -> list[dict[str, Any]]:
-    """保活换血（吸收 free-dam-man 保留健康线 + GeorgeXie 验证窗）：
-    成功清零 fails 并记 last_ok；池内独有节点连续失败 max_fails 轮淘汰，
-    不让死节点留满 TTL 每轮白耗 Worker 额度；新鲜节点失败保留（源头还在）。
-    Worker 整体异常（rate_limited/worker_error）不计失败，避免误杀。"""
+    """保活换血：成功清零 fails 并记 last_ok；池内独有节点连续失败
+    max_fails 轮淘汰；新鲜节点失败保留。检测服务整体异常不计失败。"""
     now = time.time() if now is None else now
     by_key = {(r.get("host"), r.get("port")): r for r in results}
     kept = []
@@ -1115,7 +1116,7 @@ def check_all(
     """并发检测；返回 (结果列表, 因整体超时未完成的数量)。"""
     results: list[dict[str, Any]] = []
     deadline = time.monotonic() + cfg.deadline_s
-    retries = 0 if _is_loopback_url(cfg.worker_base) else cfg.check_retries
+    retries = cfg.check_retries  # 本地检测零额度，同样重试
     stop_event = threading.Event()
     with ThreadPoolExecutor(max_workers=cfg.concurrency) as pool:
         futures = {
@@ -1315,7 +1316,7 @@ def resolve_edge_hosts(cfg: Config, session: requests.Session) -> tuple[list[str
         "EDGE POOL",
         f"入口地址池: 静态/配置 {len(cfg.edge_hosts)} 个, API {len(api_endpoints)} 个, 合并 {total_candidates} 个",
     )
-    if cfg.probe_edges and not _is_loopback_url(cfg.worker_base):
+    if cfg.probe_edges:  # 优选探活由 runner 直连，本地检测模式同样执行
         probed = probe_edge_hosts(combined, cfg.edge_probe_timeout)
         if probed:
             return probed, total_candidates
@@ -1580,6 +1581,8 @@ def main() -> None:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
     unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    fresh_keys: set[tuple[str, int]] = set()
+    kept_entries: list[dict[str, Any]] = []
     if cfg.pool_file:
         pool_entries = load_pool(cfg.pool_file, cfg.pool_url, api_session)
         fresh_keys = {(n.host, n.port) for n in unique_nodes}
@@ -1603,25 +1606,47 @@ def main() -> None:
     else:
         log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
 
-    # Worker 预检：节点死活由 Worker 以 HTTP 200 + success=false 返回，
-    # 非 200 / 网络异常说明检测服务本身不可用（2026-12-21 check 域名与
-    # Pages 项目同返空 404，296 个节点全打成 Worker 异常才死，日志看不出
-    # 是服务没了）。先探一发快速失败并点名原因，服务恢复后自动续跑。
-    if unique_nodes:
+    # Worker 预检 + 本地兜底：节点死活由 Worker 以 HTTP 200 + success=false
+    # 返回，非 200 / 网络异常说明检测服务本身不可用（如 2026-12-21
+    # Cloudflare 免费额度打满，check 服务全返 404）。预检失败先切
+    # runner 本机检测器（local_checker.py，127.0.0.1）继续本轮；
+    # 本地也起不来才快速失败，不发布空结果。
+    using_local = _is_loopback_url(cfg.worker_base)
+    if unique_nodes and not using_local:
         probe = _check_once(unique_nodes[0], worker_session, cfg.worker_base, cfg.check_timeout)
         if probe.get("worker_error"):
             time.sleep(2)
             probe = _check_once(unique_nodes[0], worker_session, cfg.worker_base, cfg.check_timeout)
         if probe.get("worker_error"):
             worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
-            die(
-                "CLOUDFLARE WORKER",
-                f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
-                "不是节点问题：请确认 Cloudflare 上 CheckSocks5 Worker/Pages 项目"
-                "与自定义域名绑定是否还在。本次不发布（保留上一次产物）",
-            )
+            if cfg.local_fallback:
+                try:
+                    from local_checker import start_local_checker
 
-    log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
+                    _local_server, local_base = start_local_checker(
+                        timeout=max(5.0, cfg.check_timeout - 2)
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    die(
+                        "LOCAL CHECKER",
+                        f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
+                        f"本地检测器也启动失败（{type(exc).__name__}: {exc}），本次不发布",
+                    )
+                cfg = replace(cfg, worker_base=local_base, concurrency=max(cfg.concurrency, 32))
+                using_local = True
+                log(
+                    "LOCAL CHECKER",
+                    f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
+                    f"已切换 runner 本机检测 {local_base.rsplit('?', 1)[0]}，不消耗 Cloudflare 额度",
+                )
+            else:
+                die(
+                    "CLOUDFLARE WORKER",
+                    f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
+                    "不是节点问题；本地兜底已关闭（LOCAL_CHECK_FALLBACK=0），本次不发布",
+                )
+
+    log("LOCAL CHECKER" if using_local else "CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
     check_started = time.time()
     results, timed_out = check_all(unique_nodes, worker_session, cfg)
@@ -1633,17 +1658,24 @@ def main() -> None:
     worker_requests = sum(int(r.get("attempts") or 0) for r in results)
     quota_pct = (worker_requests / CF_FREE_DAILY_REQUESTS) * 100
 
-    log(
-        "CLOUDFLARE WORKER",
-        f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, "
-        f"实际消耗 Worker 请求 {worker_requests} 次（占免费日额 {quota_pct:.2f}%）, 用时 {elapsed:.1f}s",
-    )
+    if using_local:
+        log(
+            "LOCAL CHECKER",
+            f"成功 {len(success)}, 失败 {len(failed)}（本地检测异常 {len(worker_errors)}）, "
+            f"本机检测 {worker_requests} 次（零 Cloudflare 额度）, 用时 {elapsed:.1f}s",
+        )
+    else:
+        log(
+            "CLOUDFLARE WORKER",
+            f"成功 {len(success)}, 失败 {len(failed)}（Worker 异常 {len(worker_errors)}）, "
+            f"实际消耗 Worker 请求 {worker_requests} 次（占免费日额 {quota_pct:.2f}%）, 用时 {elapsed:.1f}s",
+        )
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
         sample = worker_errors[0].get("error") if worker_errors else "unknown"
         die(
-            "CLOUDFLARE WORKER",
-            f"检测 Worker 全部请求异常（样本错误: {sample}），本次不发布（保留上一次产物）",
+            "LOCAL CHECKER" if using_local else "CLOUDFLARE WORKER",
+            f"检测服务全部请求异常（样本错误: {sample}），本次不发布（保留上一次产物）",
         )
 
     if unique_nodes and not success:
