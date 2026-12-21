@@ -1603,6 +1603,24 @@ def main() -> None:
     else:
         log("VPN GATE", f"合并原始节点 {raw_count}, SSTP {sstp_count}, 双重去重后 {total_unique}")
 
+    # Worker 预检：节点死活由 Worker 以 HTTP 200 + success=false 返回，
+    # 非 200 / 网络异常说明检测服务本身不可用（2026-12-21 check 域名与
+    # Pages 项目同返空 404，296 个节点全打成 Worker 异常才死，日志看不出
+    # 是服务没了）。先探一发快速失败并点名原因，服务恢复后自动续跑。
+    if unique_nodes:
+        probe = _check_once(unique_nodes[0], worker_session, cfg.worker_base, cfg.check_timeout)
+        if probe.get("worker_error"):
+            time.sleep(2)
+            probe = _check_once(unique_nodes[0], worker_session, cfg.worker_base, cfg.check_timeout)
+        if probe.get("worker_error"):
+            worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
+            die(
+                "CLOUDFLARE WORKER",
+                f"检测 Worker 不可用（{worker_host} 预检返回 {probe.get('error')}），"
+                "不是节点问题：请确认 Cloudflare 上 CheckSocks5 Worker/Pages 项目"
+                "与自定义域名绑定是否还在。本次不发布（保留上一次产物）",
+            )
+
     log("CLOUDFLARE WORKER", f"提交检测: {len(unique_nodes)}")
 
     check_started = time.time()
@@ -1622,7 +1640,11 @@ def main() -> None:
     )
 
     if unique_nodes and not success and len(worker_errors) == len(unique_nodes):
-        die("CLOUDFLARE WORKER", "检测 Worker 全部请求异常，本次不发布（保留上一次产物）")
+        sample = worker_errors[0].get("error") if worker_errors else "unknown"
+        die(
+            "CLOUDFLARE WORKER",
+            f"检测 Worker 全部请求异常（样本错误: {sample}），本次不发布（保留上一次产物）",
+        )
 
     if unique_nodes and not success:
         die("RESULT", "所有节点检测失败，本次不发布（保留上一次产物）")
