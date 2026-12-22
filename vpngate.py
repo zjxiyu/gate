@@ -446,11 +446,12 @@ class Config:
             optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
             nodes_url=derive_nodes_url(),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
+            # 优化钳制：workflow 环境变量可能残留旧值，代码侧封顶，少而精导出
+            max_residential_per_country=min(_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20), 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 30),
             vpngate_extra_mirrors=extra_mirrors,
             check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
-            edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
+            edge_per_node=min(_env_int("EDGE_PER_NODE", 1, minimum=1), 1),
             fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
@@ -464,7 +465,7 @@ class Config:
                 )
             ),
             pool_url=derive_pool_url(),
-            pool_ttl_days=_env_float("POOL_TTL_DAYS", 3.0, minimum=0.0),
+            pool_ttl_days=min(_env_float("POOL_TTL_DAYS", 3.0, minimum=0.0), 3.0),
             pool_max_per_country=_env_int("POOL_MAX_PER_COUNTRY", 40, minimum=1),
             pool_max_total=_env_int("POOL_MAX_TOTAL", 900, minimum=1),
             local_fallback=_env_bool("LOCAL_CHECK_FALLBACK", True),
