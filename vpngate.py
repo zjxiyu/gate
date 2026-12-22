@@ -446,11 +446,11 @@ class Config:
             optimal_api=os.environ.get("OPTIMAL_API", DEFAULT_OPTIMAL_API),
             nodes_url=derive_nodes_url(),
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
-            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 50),
+            max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 30),
             vpngate_extra_mirrors=extra_mirrors,
             check_retries=_env_int("CHECK_RETRIES", 1, minimum=0),
-            edge_per_node=_env_int("EDGE_PER_NODE", 3, minimum=1),
+            edge_per_node=_env_int("EDGE_PER_NODE", 1, minimum=1),
             fast_latency_ms=_env_int("FAST_LATENCY_MS", 1500, minimum=0),
             edge_probe_timeout=_env_float("EDGE_PROBE_TIMEOUT", 3.5, minimum=0.5),
             probe_edges=_env_bool("PROBE_EDGES", True),
@@ -464,7 +464,7 @@ class Config:
                 )
             ),
             pool_url=derive_pool_url(),
-            pool_ttl_days=_env_float("POOL_TTL_DAYS", 14.0, minimum=0.0),
+            pool_ttl_days=_env_float("POOL_TTL_DAYS", 3.0, minimum=0.0),
             pool_max_per_country=_env_int("POOL_MAX_PER_COUNTRY", 40, minimum=1),
             pool_max_total=_env_int("POOL_MAX_TOTAL", 900, minimum=1),
             local_fallback=_env_bool("LOCAL_CHECK_FALLBACK", True),
@@ -929,10 +929,11 @@ def merge_pool(
 
 def update_pool_after_check(
     entries: list[dict[str, Any]], results: list[dict[str, Any]], fresh_keys: set[tuple[str, int]],
-    now: float | None = None, max_fails: int = 3,
+    now: float | None = None, max_fails: int = 2,
 ) -> list[dict[str, Any]]:
     """保活换血：成功清零 fails 并记 last_ok；池内独有节点连续失败
-    max_fails 轮淘汰；新鲜节点失败保留。检测服务整体异常不计失败。"""
+    max_fails 轮淘汰；从没成功过的节点失败 1 次即淘汰，不占检测名额。
+    检测服务整体异常不计失败。"""
     now = time.time() if now is None else now
     by_key = {(r.get("host"), r.get("port")): r for r in results}
     kept = []
@@ -945,7 +946,10 @@ def update_pool_after_check(
                 entry["last_ok"] = now
             elif not result.get("worker_error") and not result.get("rate_limited"):
                 entry["fails"] = int(entry.get("fails") or 0) + 1
-                if key not in fresh_keys and entry["fails"] >= max_fails:
+                never_ok = not entry.get("last_ok")
+                if (never_ok and entry["fails"] >= 1) or (
+                    key not in fresh_keys and entry["fails"] >= max_fails
+                ):
                     continue
         kept.append(entry)
     return kept
@@ -1699,7 +1703,7 @@ def main() -> None:
     if cfg.pool_file:
         kept_entries = update_pool_after_check(kept_entries, results, fresh_keys)
         save_pool(cfg.pool_file, kept_entries)
-        log("POOL", f"保活换血后累积池 {len(kept_entries)} 条（连续失败 3 轮的池内死节点已淘汰）")
+        log("POOL", f"保活换血后累积池 {len(kept_entries)} 条（连续失败 2 轮、从没成功失败 1 次的池内死节点已淘汰）")
 
     if worker_errors and len(worker_errors) > len(unique_nodes) * 0.2:
         alerts.append({
